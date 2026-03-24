@@ -2,11 +2,14 @@ import jax.numpy as np
 from jax import Array
 import interpax as ipx
 import dLux.utils as dlu
+from abcdLux.coords import unpack_size, pad_to, crop_to, unpack_coord_spec
 
 __all__ = [
     "interp",
     "scale",
     "rotate",
+    "fourier_interp",
+    "rotate_fourier",
 ]
 
 
@@ -106,3 +109,110 @@ def rotate(array: Array, angle: Array, method: str = "linear") -> Array:
 
     # Interpolate
     return interp(array, coords_in, coords_out, method)
+
+
+def _shear_fourier(
+    u: Array,
+    shear: float,
+    axis: str,
+) -> Array:
+    """
+    Apply a dimensionless shear using the Fourier shift theorem.
+
+    Parameters
+    ----------
+    u : Array
+        2D field of shape (Ny, Nx).
+    shear : float
+        Dimensionless shear coefficient, with coordinates measured in pixels.
+    axis : str
+        "x" : g(x, y) = f(x - shear*y, y)
+        "y" : g(x, y) = f(x, y - shear*x)
+
+    Returns
+    -------
+    Array
+        Sheared field, same shape as u.
+    """
+    Ny, Nx = u.shape
+    x, y = unpack_coord_spec(((Nx, Ny), (1.0, 1.0)))
+
+    if axis == "x":
+        kx = np.fft.fftfreq(Nx, d=1.0)          # cycles per pixel
+        F = np.fft.fft(u, axis=-1)
+        phase = np.exp(-2j * np.pi * shear * y[:, None] * kx[None, :])
+        return np.fft.ifft(F * phase, axis=-1)
+
+    elif axis == "y":
+        ky = np.fft.fftfreq(Ny, d=1.0)          # cycles per pixel
+        F = np.fft.fft(u, axis=0)
+        phase = np.exp(-2j * np.pi * shear * x[None, :] * ky[:, None])
+        return np.fft.ifft(F * phase, axis=0)
+
+    else:
+        raise ValueError("axis must be 'x' or 'y'")
+
+def _rotate_fourier(
+    u: Array,
+    theta: float,
+) -> Array:
+    """
+    Rotate a 2D field by angle theta using the exact three-shear decomposition.
+    """
+    a = -np.tan(theta / 2.0)
+    b = np.sin(theta)
+
+    u = _shear_fourier(u, a, axis="x")
+    u = _shear_fourier(u, b, axis="y")
+    u = _shear_fourier(u, a, axis="x")
+
+    return u
+
+def fourier_interp(
+    u: Array,
+    interp_fac: int | tuple[int, int],
+) -> Array:
+    """
+    Fourier interpolation by zero-padding the Fourier plane.
+
+    Assumes unit pixel spacing on input, so output spacing becomes
+    smaller by the padding factor.
+    """
+    Ny_in, Nx_in = u.shape
+    padfac_y, padfac_x = unpack_size(interp_fac)
+
+    Ny_out = padfac_y * Ny_in
+    Nx_out = padfac_x * Nx_in
+
+    u_fft = np.fft.fftshift(np.fft.fft2(u))
+    u_fft_pad = pad_to(u_fft, (Ny_out, Nx_out))
+
+    u_interp = (Ny_out / Ny_in) * (Nx_out / Nx_in) * np.fft.ifft2(
+        np.fft.ifftshift(u_fft_pad)
+    )
+    return u_interp
+
+def fourier_rotate(
+    u: Array,
+    theta: float,
+    pad_fac: int | tuple[int, int] = 2,
+    interp_fac: int | tuple[int, int] = 2,
+    real: bool = True,
+) -> Array:
+    """
+    Rotate a 2D field by angle theta using the exact three-shear decomposition.
+
+    Applying the method from Larkin et al. (1997), we pad in both the spatial
+    and Fourier domains before performing the three-shear rotation.
+    """
+
+    Ny_in, Nx_in = u.shape
+    npad = (Nx_in*pad_fac, Ny_in*pad_fac)
+    u_pad = pad_to(u, npad)
+    u_interp = fourier_interp(u_pad, interp_fac)
+    u_rot = _rotate_fourier(u_interp, theta)
+    u_crop = crop_to(u_rot[::interp_fac, ::interp_fac], (Nx_in, Ny_in))
+    if real:
+        return np.real(u_crop)
+    else:
+        return u_crop

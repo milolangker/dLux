@@ -54,6 +54,8 @@ from .interpolation import (
     interp as interp,
     scale as scale,
     rotate as rotate,
+    fourier_interp as fourier_interp,
+    fourier_rotate as fourier_rotate,
 )
 from .math import (
     factorial as factorial,
